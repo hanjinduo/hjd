@@ -1,0 +1,102 @@
+name: Deploy hjd
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-hjd
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: 3.12
+
+      - name: Build frontend
+        run: |
+          cd frontend
+          npm install
+          npm run build
+
+      - name: Prepare FastAPI static
+        run: |
+          mkdir -p static
+          rm -rf static/*
+          cp -r frontend/dist/. static/
+
+      - name: Python syntax check
+        run: python -m compileall -q app
+
+      - name: Pack release
+        run: tar -czf release.tar.gz app frontend/dist static deploy requirements.txt .env.example
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: release.tar.gz
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+
+      - name: Upload to server
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          source: release.tar.gz
+          target: /opt/hjd/incoming/
+
+      - name: Switch release and restart
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            set -e
+            PREV="$(readlink -f /opt/hjd/current || true)"
+            RELEASE="/opt/hjd/releases/${{ github.sha }}"
+            mkdir -p "$RELEASE"
+            tar -xzf /opt/hjd/incoming/release.tar.gz -C "$RELEASE"
+            rm -f /opt/hjd/incoming/release.tar.gz
+            /opt/hjd/venv/bin/pip install -q -r "$RELEASE/requirements.txt"
+            ln -sfn "$RELEASE" /opt/hjd/current
+            sudo -n systemctl restart hjd
+            ok=0
+            for i in $(seq 1 20); do
+              sleep 2
+              if curl -fsS http://127.0.0.1:8000/api/health >/dev/null; then
+                ok=1
+                break
+              fi
+            done
+            if [ "$ok" != "1" ]; then
+              if [ -n "$PREV" ]; then
+                ln -sfn "$PREV" /opt/hjd/current
+                sudo -n systemctl restart hjd
+              fi
+              echo "health check failed, rolled back"
+              exit 1
+            fi
+            ls -1dt /opt/hjd/releases/* | tail -n +6 | xargs -r rm -rf
